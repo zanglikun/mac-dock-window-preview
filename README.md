@@ -29,6 +29,12 @@
 - 辅助功能权限：识别 Dock 图标并激活目标窗口
 - 屏幕与系统音频录制权限：生成窗口缩略图
 
+## 下载
+
+前往 [Releases](https://github.com/zanglikun/mac-dock-window-preview/releases/latest) 下载最新的 `DockWindowPreview-*-macos.zip`，解压后将“窗口悬浮预览.app”移入“应用程序”即可。
+
+当前 Release 使用本地签名，尚未经过 Apple 公证。如果 macOS 首次打开时提示无法验证开发者，请在 Finder 中右键点击应用，选择“打开”并再次确认。
+
 ## 构建与运行
 
 克隆仓库后执行：
