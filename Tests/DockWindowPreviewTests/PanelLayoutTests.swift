@@ -9,6 +9,7 @@ enum PanelLayoutChecks {
         checkManyWindows()
         checkWindowSelection()
         checkStableWindowOrdering()
+        checkWindowCycling()
         checkBlankThumbnailDetection()
         print("Layout and window-filter checks passed")
     }
@@ -85,6 +86,30 @@ enum PanelLayoutChecks {
             current: [3, 2],
             previous: [1, 2, 3]
         ) == [2, 3])
+    }
+
+    private static func checkWindowCycling() {
+        let ids = [1, 2, 3]
+        precondition(WindowOrdering.adjacentID(
+            in: ids,
+            current: 1,
+            reverse: false
+        ) == 2)
+        precondition(WindowOrdering.adjacentID(
+            in: ids,
+            current: 3,
+            reverse: false
+        ) == 1)
+        precondition(WindowOrdering.adjacentID(
+            in: ids,
+            current: 1,
+            reverse: true
+        ) == 3)
+        precondition(WindowOrdering.adjacentID(
+            in: [],
+            current: nil as Int?,
+            reverse: false
+        ) == nil)
     }
 
     private static func solidImage(gray: CGFloat) -> CGImage {

@@ -37,6 +37,19 @@ enum WindowOrdering {
         let retainedIDs = Set(retained)
         return retained + current.filter { !retainedIDs.contains($0) }
     }
+
+    static func adjacentID<ID: Equatable>(
+        in ids: [ID],
+        current: ID?,
+        reverse: Bool
+    ) -> ID? {
+        guard !ids.isEmpty else { return nil }
+        guard let current, let index = ids.firstIndex(of: current) else {
+            return reverse ? ids.last : ids.first
+        }
+        let offset = reverse ? ids.count - 1 : 1
+        return ids[(index + offset) % ids.count]
+    }
 }
 
 enum ThumbnailQuality {

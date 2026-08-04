@@ -54,11 +54,13 @@ struct PreviewState {
 @MainActor
 final class PreviewModel: ObservableObject {
     @Published private(set) var state = PreviewState.empty
+    @Published private(set) var selectedWindowID: CGWindowID?
 
     var onSelect: ((WindowPreview) -> Void)?
     var onQuit: (() -> Void)?
 
     func beginLoading(applicationName: String) {
+        selectedWindowID = nil
         state = PreviewState(
             applicationName: applicationName,
             windows: [],
@@ -67,7 +69,19 @@ final class PreviewModel: ObservableObject {
         )
     }
 
-    func present(applicationName: String, windows: [WindowPreview]) {
+    func present(
+        applicationName: String,
+        windows: [WindowPreview],
+        preferredWindowID: CGWindowID?
+    ) {
+        let currentSelection = selectedWindowID.flatMap { selectedID in
+            windows.contains { $0.id == selectedID } ? selectedID : nil
+        }
+        selectedWindowID = currentSelection
+            ?? preferredWindowID.flatMap { preferredID in
+                windows.contains { $0.id == preferredID } ? preferredID : nil
+            }
+            ?? windows.first?.id
         state = PreviewState(
             applicationName: applicationName,
             windows: windows,
@@ -76,11 +90,38 @@ final class PreviewModel: ObservableObject {
         )
     }
 
-    func finish(windows: [WindowPreview]) {
-        present(applicationName: state.applicationName, windows: windows)
+    func finish(windows: [WindowPreview], preferredWindowID: CGWindowID?) {
+        present(
+            applicationName: state.applicationName,
+            windows: windows,
+            preferredWindowID: preferredWindowID
+        )
+    }
+
+    func resetSelection() {
+        selectedWindowID = nil
+    }
+
+    @discardableResult
+    func selectAdjacentWindow(reverse: Bool) -> Bool {
+        guard let nextID = WindowOrdering.adjacentID(
+            in: state.windows.map(\.id),
+            current: selectedWindowID,
+            reverse: reverse
+        ) else {
+            return false
+        }
+        selectedWindowID = nextID
+        return true
+    }
+
+    var selectedWindow: WindowPreview? {
+        guard let selectedWindowID else { return nil }
+        return state.windows.first { $0.id == selectedWindowID }
     }
 
     func fail(message: String) {
+        selectedWindowID = nil
         state = PreviewState(
             applicationName: state.applicationName,
             windows: [],
@@ -112,7 +153,10 @@ struct PreviewPanelView: View {
                         let index = row * layout.columns + column
                         if index < model.state.windows.count {
                             let window = model.state.windows[index]
-                            WindowCard(window: window) {
+                            WindowCard(
+                                window: window,
+                                isSelected: model.selectedWindowID == window.id
+                            ) {
                                 model.onSelect?(window)
                             }
                         }
@@ -129,7 +173,10 @@ struct PreviewPanelView: View {
         ScrollView(.vertical, showsIndicators: true) {
             LazyVGrid(columns: columns, spacing: PanelLayout.spacing) {
                 ForEach(model.state.windows) { window in
-                    WindowCard(window: window) {
+                    WindowCard(
+                        window: window,
+                        isSelected: model.selectedWindowID == window.id
+                    ) {
                         model.onSelect?(window)
                     }
                 }
@@ -199,6 +246,7 @@ struct PreviewPanelView: View {
 
 struct WindowCard: View {
     let window: WindowPreview
+    let isSelected: Bool
     let action: () -> Void
 
     var body: some View {
@@ -227,16 +275,24 @@ struct WindowCard: View {
                     .lineLimit(1)
                     .padding(.horizontal, 10)
                     .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-                    .background(Color(nsColor: .controlBackgroundColor).opacity(0.72))
+                    .background(
+                        isSelected
+                            ? Color.accentColor.opacity(0.18)
+                            : Color(nsColor: .controlBackgroundColor).opacity(0.72)
+                    )
             }
             .frame(width: PanelLayout.cardWidth, height: PanelLayout.cardHeight)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(.white.opacity(0.12), lineWidth: 1)
+                    .strokeBorder(
+                        isSelected ? Color.accentColor : .white.opacity(0.12),
+                        lineWidth: isSelected ? 3 : 1
+                    )
             }
         }
         .buttonStyle(.plain)
+        .accessibilityValue(isSelected ? "当前选择" : "")
     }
 }
 
@@ -380,6 +436,30 @@ enum AccessibilityReader {
         AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         AXUIElementSetAttributeValue(target, kAXMainAttribute as CFString, kCFBooleanTrue)
         AXUIElementPerformAction(target, kAXRaiseAction as CFString)
+    }
+
+    static func preferredWindowID(
+        processIdentifier: pid_t,
+        windows: [WindowDescriptor]
+    ) -> CGWindowID? {
+        guard !windows.isEmpty else { return nil }
+        let application = AXUIElementCreateApplication(processIdentifier)
+        let focusedWindow: AXUIElement? = value(
+            application,
+            attribute: kAXFocusedWindowAttribute
+        )
+        let mainWindow: AXUIElement? = value(
+            application,
+            attribute: kAXMainWindowAttribute
+        )
+        guard let target = focusedWindow ?? mainWindow,
+              let title = stringValue(target, attribute: kAXTitleAttribute),
+              let frame = frameValue(target) else {
+            return nil
+        }
+        return windows.first {
+            $0.title == title && WindowSelection.framesMatch($0.frame, frame)
+        }?.id
     }
 
     private static func application(fromDockElement element: AXUIElement) -> DockApplication? {
@@ -576,6 +656,24 @@ enum WindowCaptureService {
     }
 }
 
+private let dockKeyboardEventCallback: CGEventTapCallBack = { _, type, event, userInfo in
+    guard let userInfo else {
+        return Unmanaged.passUnretained(event)
+    }
+    let coordinator = Unmanaged<DockHoverCoordinator>
+        .fromOpaque(userInfo)
+        .takeUnretainedValue()
+    return MainActor.assumeIsolated {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            coordinator.reenableKeyboardEventTap()
+            return Unmanaged.passUnretained(event)
+        }
+        return coordinator.handleKeyboardEvent(type: type, event: event)
+            ? nil
+            : Unmanaged.passUnretained(event)
+    }
+}
+
 @MainActor
 final class DockHoverCoordinator {
     private struct PointerSample {
@@ -602,6 +700,9 @@ final class DockHoverCoordinator {
     private var loadTask: Task<Void, Never>?
     private var thumbnailCache: [CGWindowID: CachedThumbnail] = [:]
     private var windowOrderByProcess: [pid_t: [CGWindowID]] = [:]
+    private var keyboardEventTap: CFMachPort?
+    private var keyboardEventSource: CFRunLoopSource?
+    private var isCyclingWindowsWithKeyboard = false
     private var isSuppressedAfterContextClick = false
     private var accessibilityTrusted = false
     private var lastAccessibilityCheckAt: TimeInterval = 0
@@ -665,7 +766,86 @@ final class DockHoverCoordinator {
             }
             return event
         }
+        installKeyboardEventTapIfNeeded()
         AppLog.runtime.info("Mouse monitors installed")
+    }
+
+    private func installKeyboardEventTapIfNeeded() {
+        guard accessibilityTrusted, keyboardEventTap == nil else { return }
+        let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
+            | (CGEventMask(1) << CGEventType.keyUp.rawValue)
+            | (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
+        guard let eventTap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: dockKeyboardEventCallback,
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else {
+            AppLog.runtime.error("Unable to install keyboard event tap")
+            return
+        }
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: eventTap, enable: true)
+        keyboardEventTap = eventTap
+        keyboardEventSource = source
+        AppLog.runtime.info("Keyboard event tap installed")
+    }
+
+    fileprivate func reenableKeyboardEventTap() {
+        guard let keyboardEventTap else { return }
+        CGEvent.tapEnable(tap: keyboardEventTap, enable: true)
+    }
+
+    fileprivate func handleKeyboardEvent(type: CGEventType, event: CGEvent) -> Bool {
+        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        if type == .flagsChanged,
+           isCyclingWindowsWithKeyboard,
+           !event.flags.contains(.maskControl) {
+            isCyclingWindowsWithKeyboard = false
+            if panelController.isVisible {
+                activateSelectedWindow()
+            }
+            return false
+        }
+
+        guard panelController.isVisible else { return false }
+        if type == .keyDown,
+           keyCode == 48,
+           event.flags.contains(.maskControl) {
+            guard panelController.model.selectAdjacentWindow(
+                reverse: event.flags.contains(.maskShift)
+            ) else {
+                return false
+            }
+            isCyclingWindowsWithKeyboard = true
+            hideTask?.cancel()
+            hideTask = nil
+            return true
+        }
+        if type == .keyUp, keyCode == 48, isCyclingWindowsWithKeyboard {
+            return true
+        }
+        if type == .keyDown, keyCode == 53, isCyclingWindowsWithKeyboard {
+            isCyclingWindowsWithKeyboard = false
+            panelController.hide()
+            return true
+        }
+        return false
+    }
+
+    private func activateSelectedWindow() {
+        guard let application = requestedApplication,
+              let window = panelController.model.selectedWindow else {
+            return
+        }
+        AccessibilityReader.focus(
+            window: window,
+            processIdentifier: application.processIdentifier
+        )
+        panelController.hide()
     }
 
     private func pointerMoved(event: NSEvent) {
@@ -673,6 +853,7 @@ final class DockHoverCoordinator {
         if now - lastAccessibilityCheckAt >= accessibilityCheckInterval {
             accessibilityTrusted = AXIsProcessTrusted()
             lastAccessibilityCheckAt = now
+            installKeyboardEventTapIfNeeded()
         }
         guard accessibilityTrusted else {
             if panelController.isVisible {
@@ -875,6 +1056,7 @@ final class DockHoverCoordinator {
 
     private func show(application: DockApplication) {
         requestedApplication = application
+        panelController.model.resetSelection()
         guard CGPreflightScreenCaptureAccess() else {
             AppLog.runtime.error("Screen capture permission missing")
             panelController.model.beginLoading(applicationName: application.name)
@@ -886,9 +1068,16 @@ final class DockHoverCoordinator {
         loadTask = Task(priority: .utility) { [weak self] in
             do {
                 guard let self else { return }
-                let descriptors = await WindowCaptureService.lightweightWindowDescriptors(
+                let rawDescriptors = await WindowCaptureService.lightweightWindowDescriptors(
                     processIdentifier: application.processIdentifier
-                ).map {
+                )
+                var preferredWindowID = rawDescriptors.flatMap {
+                    AccessibilityReader.preferredWindowID(
+                        processIdentifier: application.processIdentifier,
+                        windows: $0
+                    ) ?? $0.first?.id
+                }
+                let descriptors = rawDescriptors.map {
                     self.windowsInStableOrder(
                         $0,
                         processIdentifier: application.processIdentifier,
@@ -911,7 +1100,8 @@ final class DockHoverCoordinator {
                     if cached.count == descriptors.count {
                         self.panelController.model.present(
                             applicationName: application.name,
-                            windows: cached
+                            windows: cached,
+                            preferredWindowID: preferredWindowID
                         )
                         self.panelController.show(
                             application: application,
@@ -936,6 +1126,19 @@ final class DockHoverCoordinator {
                 let captureCandidates = try await WindowCaptureService.windowCandidates(
                     processIdentifier: application.processIdentifier
                 )
+                if preferredWindowID == nil {
+                    let candidateDescriptors = captureCandidates.map {
+                        WindowDescriptor(
+                            id: $0.preview.id,
+                            title: $0.preview.title,
+                            frame: $0.preview.frame
+                        )
+                    }
+                    preferredWindowID = AccessibilityReader.preferredWindowID(
+                        processIdentifier: application.processIdentifier,
+                        windows: candidateDescriptors
+                    ) ?? captureCandidates.first?.preview.id
+                }
                 let orderedCaptureCandidates = self.windowsInStableOrder(
                     captureCandidates,
                     processIdentifier: application.processIdentifier,
@@ -957,8 +1160,14 @@ final class DockHoverCoordinator {
                     )
                 }
                 if !cached.isEmpty,
-                   candidates.map(\.id).starts(with: cached.map(\.id)) {
-                    self.panelController.model.finish(windows: cached)
+                   candidates.map(\.id).starts(with: cached.map(\.id)),
+                   preferredWindowID.map({ preferredID in
+                       cached.contains { $0.id == preferredID }
+                   }) ?? true {
+                    self.panelController.model.finish(
+                        windows: cached,
+                        preferredWindowID: preferredWindowID
+                    )
                     self.panelController.resizeAndReposition(
                         application: application,
                         windowCount: cached.count
@@ -992,7 +1201,10 @@ final class DockHoverCoordinator {
                 AppLog.runtime.info(
                     "Preview load for \(application.name, privacy: .public): candidates=\(candidates.count) valid=\(windows.count) captured=\(captured.count) elapsedMs=\(elapsedMilliseconds)"
                 )
-                self.panelController.model.finish(windows: windows)
+                self.panelController.model.finish(
+                    windows: windows,
+                    preferredWindowID: preferredWindowID
+                )
                 self.panelController.resizeAndReposition(
                     application: application,
                     windowCount: windows.count
