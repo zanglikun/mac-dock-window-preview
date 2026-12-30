@@ -16,21 +16,23 @@
 
 ## 功能
 
-- 悬停 Dock 应用图标即可查看窗口缩略图。
-- 默认高亮当前主窗口，也就是直接点击该 Dock 图标时系统会唤起的窗口。
+- 悬停 Dock 应用图标即可选择窗口。卡片先显示标题，随后按需补上缩略图。
+- 30 秒内再次悬停同一应用，立即显示上次的窗口列表，包括空列表。停留满 2 秒后刷新一次，提前移开会取消刷新。
+- 最小化的窗口带有减号图标。点击卡片或用键盘选中即可恢复该窗口。
+- 默认高亮最近识别的主窗口。使用 `Ctrl+Tab` 时，刷新会保留仍然存在的高亮窗口。
 - 点击缩略图切换到对应窗口；点击其他窗口后，已有缩略图的位置不会互换。
 - 支持 `Ctrl+Tab` 按顺序循环选择窗口，`Ctrl+Shift+Tab` 反向选择，松开 `Ctrl` 即激活高亮窗口。
-- 根据窗口数量自适应排列，超过两行后可滚动查看。
+- 超过两行后可滚动查看，键盘选择会自动滚动到高亮卡片。
 - 在预览面板中直接正常退出当前应用。
-- 支持底部、左侧和右侧 Dock，以及多显示器环境。
+- 支持底部、左侧和右侧 Dock。更换显示器或移动 Dock 后会更新预览位置。
 - 使用鼠标事件、轻量元数据校验和缩略图缓存减少系统开销。
 
 ## 使用方式
 
 1. 将鼠标停在 Dock 中正在运行的应用图标上。
-2. 预览面板弹出后，带高亮边框的卡片是该应用当前的主窗口。
+2. 预览面板弹出后，高亮边框表示当前选择，默认是最近识别的主窗口。
 3. 可以直接点击卡片切换，也可以按住 `Ctrl` 并重复按 `Tab` 循环高亮；同时按住 `Shift` 可反向循环。
-4. 松开 `Ctrl` 后，应用会激活当前高亮的窗口并收起预览面板。
+4. 松开 `Ctrl` 后，应用会激活当前高亮的窗口并收起预览面板。循环选择时可按 `Esc` 取消。
 5. 点击面板右上角的红色电源按钮，可正常退出该应用。
 
 ## 系统要求
@@ -66,14 +68,18 @@ swift build
 
 ## 测试
 
-运行布局、窗口筛选、缩略图质量、稳定排序和键盘循环检查：
+运行窗口匹配、最小化卡片、截图缓存、Dock 热区和键盘循环检查。加上 `--ui` 会临时打开一个测试面板，验证跨行选择后实际发生滚动。
 
 ```bash
 swiftc Sources/DockWindowPreview/PanelLayout.swift \
+  Sources/DockWindowPreview/DockWindowPreviewApp.swift \
   Sources/DockWindowPreview/WindowSelection.swift \
+  Sources/DockWindowPreview/WindowInventory.swift \
+  Sources/DockWindowPreview/ThumbnailCache.swift \
+  Sources/DockWindowPreview/HoverPreviewCache.swift \
   Tests/DockWindowPreviewTests/PanelLayoutTests.swift \
   -o .build/panel-layout-checks
-.build/panel-layout-checks
+.build/panel-layout-checks --ui
 ```
 
 ## 实现
@@ -88,8 +94,9 @@ swiftc Sources/DockWindowPreview/PanelLayout.swift \
 ## 已知限制
 
 - 这是覆盖在系统 Dock 附近的独立面板，不会修改 Dock 本身。
-- 只展示当前桌面中有标题的标准窗口；最小化窗口不会显示。
-- 某些受保护内容无法被 ScreenCaptureKit 捕获，因此会被过滤。
+- 面板列出当前桌面符合筛选条件的可见窗口，以及应用通过辅助功能提供的有标题的最小化标准窗口。
+- 受保护内容、近乎纯色的黑白画面或截图失败的窗口显示标题和占位图标。截图成功后缓存 30 秒，单窗截图失败或没有可用画面时等待 4 秒才允许重试。
+- 如果系统提供的信息无法区分两个窗口，选择时面板会保留，并提示无法确定目标。
 - 浏览器标签页不是独立窗口，不会单独出现在预览中。
 
 ## 贡献

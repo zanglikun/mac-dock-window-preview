@@ -1,6 +1,19 @@
 import CoreGraphics
 import Foundation
 
+enum DockGeometry {
+    static func hotZone(in screen: CGRect, orientation: String, depth: CGFloat) -> CGRect {
+        switch orientation {
+        case "left":
+            return CGRect(x: screen.minX, y: screen.minY, width: depth, height: screen.height)
+        case "right":
+            return CGRect(x: screen.maxX - depth, y: screen.minY, width: depth, height: screen.height)
+        default:
+            return CGRect(x: screen.minX, y: screen.minY, width: screen.width, height: depth)
+        }
+    }
+}
+
 struct PanelLayout: Equatable {
     static let cardWidth: CGFloat = 216
     static let cardHeight: CGFloat = 164

@@ -24,19 +24,6 @@ struct DockApplication: Equatable {
     }
 }
 
-struct WindowPreview: Identifiable {
-    let id: CGWindowID
-    let title: String
-    let frame: CGRect
-    let image: NSImage?
-}
-
-struct WindowDescriptor: Sendable {
-    let id: CGWindowID
-    let title: String
-    let frame: CGRect
-}
-
 struct PreviewState {
     let applicationName: String
     let windows: [WindowPreview]
@@ -54,7 +41,8 @@ struct PreviewState {
 @MainActor
 final class PreviewModel: ObservableObject {
     @Published private(set) var state = PreviewState.empty
-    @Published private(set) var selectedWindowID: CGWindowID?
+    @Published private(set) var selectedWindowID: WindowPreview.ID?
+    @Published var selectionNotice: String?
 
     var onSelect: ((WindowPreview) -> Void)?
     var onQuit: (() -> Void)?
@@ -72,9 +60,10 @@ final class PreviewModel: ObservableObject {
     func present(
         applicationName: String,
         windows: [WindowPreview],
-        preferredWindowID: CGWindowID?
+        preferredWindowID: WindowPreview.ID?,
+        preserveSelection: Bool = true
     ) {
-        let currentSelection = selectedWindowID.flatMap { selectedID in
+        let currentSelection = (preserveSelection ? selectedWindowID : nil).flatMap { selectedID in
             windows.contains { $0.id == selectedID } ? selectedID : nil
         }
         selectedWindowID = currentSelection
@@ -90,16 +79,9 @@ final class PreviewModel: ObservableObject {
         )
     }
 
-    func finish(windows: [WindowPreview], preferredWindowID: CGWindowID?) {
-        present(
-            applicationName: state.applicationName,
-            windows: windows,
-            preferredWindowID: preferredWindowID
-        )
-    }
-
     func resetSelection() {
         selectedWindowID = nil
+        selectionNotice = nil
     }
 
     @discardableResult
@@ -112,6 +94,7 @@ final class PreviewModel: ObservableObject {
             return false
         }
         selectedWindowID = nextID
+        selectionNotice = nil
         return true
     }
 
@@ -170,19 +153,22 @@ struct PreviewPanelView: View {
     }
 
     private var scrollableGrid: some View {
-        ScrollView(.vertical, showsIndicators: true) {
-            LazyVGrid(columns: columns, spacing: PanelLayout.spacing) {
-                ForEach(model.state.windows) { window in
-                    WindowCard(
-                        window: window,
-                        isSelected: model.selectedWindowID == window.id
-                    ) {
-                        model.onSelect?(window)
+        ScrollViewReader { reader in
+            ScrollView(.vertical, showsIndicators: true) {
+                LazyVGrid(columns: columns, spacing: PanelLayout.spacing) {
+                    ForEach(model.state.windows) { window in
+                        WindowCard(window: window, isSelected: model.selectedWindowID == window.id) {
+                            model.onSelect?(window)
+                        }
+                        .id(window.id)
                     }
                 }
+                .padding(.horizontal, PanelLayout.horizontalPadding)
+                .padding(.bottom, PanelLayout.bottomPadding)
             }
-            .padding(.horizontal, PanelLayout.horizontalPadding)
-            .padding(.bottom, PanelLayout.bottomPadding)
+            .onChange(of: model.selectedWindowID, initial: true) { _, selection in
+                if let selection { reader.scrollTo(selection) }
+            }
         }
     }
 
@@ -193,7 +179,9 @@ struct PreviewPanelView: View {
                     .font(.system(size: 14, weight: .semibold))
                     .lineLimit(1)
                 Spacer()
-                if !model.state.windows.isEmpty {
+                if let notice = model.selectionNotice {
+                    Text(notice).font(.caption)
+                } else if !model.state.windows.isEmpty {
                     Text("\(model.state.windows.count) 个窗口")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
@@ -260,7 +248,7 @@ struct WindowCard: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .background(Color.black.opacity(0.12))
                     } else {
-                        Image(systemName: "macwindow")
+                        Image(systemName: window.isMinimized ? "minus.rectangle" : "macwindow")
                             .font(.system(size: 32, weight: .light))
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -292,7 +280,9 @@ struct WindowCard: View {
             }
         }
         .buttonStyle(.plain)
-        .accessibilityValue(isSelected ? "当前选择" : "")
+        .help(window.isMinimized ? "恢复 \(window.title)" : window.title)
+        .accessibilityLabel(window.isMinimized ? "\(window.title)，已最小化" : window.title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -304,6 +294,7 @@ final class PreviewPanel: NSPanel {
 @MainActor
 final class PanelController {
     let model = PreviewModel()
+    var orientation = "bottom"
     private let panel: PreviewPanel
 
     init() {
@@ -329,14 +320,9 @@ final class PanelController {
     func show(application: DockApplication, windowCount: Int = 1) {
         let size = PanelLayout.make(windowCount: windowCount).size
         let origin = panelOrigin(size: size, dockFrame: application.dockFrame)
-        panel.setFrame(CGRect(origin: origin, size: size), display: true)
-        panel.orderFrontRegardless()
-    }
-
-    func resizeAndReposition(application: DockApplication, windowCount: Int) {
-        let size = PanelLayout.make(windowCount: windowCount).size
-        let origin = panelOrigin(size: size, dockFrame: application.dockFrame)
-        panel.setFrame(CGRect(origin: origin, size: size), display: true)
+        let frame = CGRect(origin: origin, size: size)
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
+        if !panel.isVisible { panel.orderFrontRegardless() }
     }
 
     func hide() {
@@ -355,10 +341,10 @@ final class PanelController {
         var x = dockRect.midX - size.width / 2
         var y = dockRect.maxY + gap
 
-        if dockRect.midX < visible.minX + 100 {
+        if orientation == "left" {
             x = dockRect.maxX + gap
             y = dockRect.midY - size.height / 2
-        } else if dockRect.midX > visible.maxX - 100 {
+        } else if orientation == "right" {
             x = dockRect.minX - size.width - gap
             y = dockRect.midY - size.height / 2
         }
@@ -418,50 +404,6 @@ enum AccessibilityReader {
         return nil
     }
 
-    static func focus(window: WindowPreview, processIdentifier: pid_t) {
-        guard let runningApplication = NSRunningApplication(processIdentifier: processIdentifier) else { return }
-        runningApplication.activate(options: [])
-
-        let application = AXUIElementCreateApplication(processIdentifier)
-        guard let windows: [AXUIElement] = value(application, attribute: kAXWindowsAttribute),
-              !windows.isEmpty else {
-            return
-        }
-
-        let bestMatch = windows.min { lhs, rhs in
-            matchScore(lhs, target: window) < matchScore(rhs, target: window)
-        }
-        guard let target = bestMatch else { return }
-
-        AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-        AXUIElementSetAttributeValue(target, kAXMainAttribute as CFString, kCFBooleanTrue)
-        AXUIElementPerformAction(target, kAXRaiseAction as CFString)
-    }
-
-    static func preferredWindowID(
-        processIdentifier: pid_t,
-        windows: [WindowDescriptor]
-    ) -> CGWindowID? {
-        guard !windows.isEmpty else { return nil }
-        let application = AXUIElementCreateApplication(processIdentifier)
-        let focusedWindow: AXUIElement? = value(
-            application,
-            attribute: kAXFocusedWindowAttribute
-        )
-        let mainWindow: AXUIElement? = value(
-            application,
-            attribute: kAXMainWindowAttribute
-        )
-        guard let target = focusedWindow ?? mainWindow,
-              let title = stringValue(target, attribute: kAXTitleAttribute),
-              let frame = frameValue(target) else {
-            return nil
-        }
-        return windows.first {
-            $0.title == title && WindowSelection.framesMatch($0.frame, frame)
-        }?.id
-    }
-
     private static func application(fromDockElement element: AXUIElement) -> DockApplication? {
         let title = stringValue(element, attribute: kAXTitleAttribute) ?? "应用"
         guard let frame = frameValue(element) else { return nil }
@@ -492,23 +434,6 @@ enum AccessibilityReader {
             processIdentifier: running.processIdentifier,
             dockFrame: frame
         )
-    }
-
-    private static func matchScore(_ element: AXUIElement, target: WindowPreview) -> CGFloat {
-        var score: CGFloat = 0
-        let title = stringValue(element, attribute: kAXTitleAttribute) ?? ""
-        if title != target.title {
-            score += 10_000
-        }
-        if let frame = frameValue(element) {
-            score += abs(frame.minX - target.frame.minX)
-            score += abs(frame.minY - target.frame.minY)
-            score += abs(frame.width - target.frame.width)
-            score += abs(frame.height - target.frame.height)
-        } else {
-            score += 100_000
-        }
-        return score
     }
 
     private static func frameValue(_ element: AXUIElement) -> CGRect? {
@@ -544,7 +469,7 @@ enum WindowCaptureService {
     }
 
     struct Candidate {
-        let preview: WindowPreview
+        let descriptor: WindowDescriptor
         let window: SCWindow
     }
 
@@ -610,34 +535,20 @@ enum WindowCaptureService {
                 return nil
             }
             return Candidate(
-                preview: WindowPreview(
+                descriptor: WindowDescriptor(
                     id: window.windowID,
                     title: title,
-                    frame: window.frame,
-                    image: nil
+                    frame: window.frame
                 ),
                 window: window
             )
         }
     }
 
-    static func capturedPreviews(for candidates: [Candidate]) async throws -> [WindowPreview] {
-        guard !candidates.isEmpty else { return [] }
-        var previews: [WindowPreview] = []
-        previews.reserveCapacity(candidates.count)
-        for candidate in candidates {
-            try Task.checkCancellation()
-            guard let image = try? await thumbnail(for: candidate.window) else { continue }
-            try Task.checkCancellation()
-            guard ThumbnailQuality.isUseful(image) else { continue }
-            previews.append(WindowPreview(
-                id: candidate.preview.id,
-                title: candidate.preview.title,
-                frame: candidate.preview.frame,
-                image: NSImage(cgImage: image, size: .zero)
-            ))
-        }
-        return previews
+    static func previewImage(for window: SCWindow) async -> NSImage? {
+        guard let image = try? await thumbnail(for: window), !Task.isCancelled,
+              ThumbnailQuality.isUseful(image) else { return nil }
+        return NSImage(cgImage: image, size: .zero)
     }
 
     private static func thumbnail(for window: SCWindow) async throws -> CGImage {
@@ -681,12 +592,6 @@ final class DockHoverCoordinator {
         let quartz: CGPoint
     }
 
-    private struct CachedThumbnail {
-        let preview: WindowPreview
-        let processIdentifier: pid_t
-        let capturedAt: TimeInterval
-    }
-
     private let panelController: PanelController
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
@@ -698,8 +603,9 @@ final class DockHoverCoordinator {
     private var hitTestDeadline: TimeInterval = 0
     private var hideTask: Task<Void, Never>?
     private var loadTask: Task<Void, Never>?
-    private var thumbnailCache: [CGWindowID: CachedThumbnail] = [:]
-    private var windowOrderByProcess: [pid_t: [CGWindowID]] = [:]
+    private var hoverCache = HoverPreviewCache()
+    private var thumbnailCache = ThumbnailCache()
+    private var windowOrderByProcess: [pid_t: [WindowPreview.ID]] = [:]
     private var keyboardEventTap: CFMachPort?
     private var keyboardEventSource: CFRunLoopSource?
     private var isCyclingWindowsWithKeyboard = false
@@ -711,28 +617,16 @@ final class DockHoverCoordinator {
     private let pointerMovementTolerance: CGFloat = 3
     private let loadDelay: TimeInterval = 0.14
     private let hideDelay: TimeInterval = 0.22
-    private let cacheLifetime: TimeInterval = 30
     private let accessibilityCheckInterval: TimeInterval = 1
-    private let dockHotZones: [CGRect]
+    private var dockHotZones: [CGRect] = []
+    private var potentialDockZones: [CGRect] = []
+    private var lastDockSettingsRead: TimeInterval = 0
 
     init(panelController: PanelController) {
         self.panelController = panelController
-        let dockPreferences = UserDefaults.standard.persistentDomain(forName: "com.apple.dock")
-        let dockOrientation = dockPreferences?["orientation"] as? String ?? "bottom"
-        let tileSize = (dockPreferences?["tilesize"] as? NSNumber)?.doubleValue ?? 64
-        let dockHotZoneDepth = min(max(CGFloat(tileSize + 32), 84), 128)
-        dockHotZones = Self.makeDockHotZones(
-            orientation: dockOrientation,
-            depth: dockHotZoneDepth
-        )
         accessibilityTrusted = AXIsProcessTrusted()
         panelController.model.onSelect = { [weak self] window in
-            guard let application = self?.requestedApplication else { return }
-            AccessibilityReader.focus(
-                window: window,
-                processIdentifier: application.processIdentifier
-            )
-            self?.panelController.hide()
+            self?.activate(window)
         }
         panelController.model.onQuit = { [weak self] in
             self?.quitRequestedApplication()
@@ -740,6 +634,11 @@ final class DockHoverCoordinator {
     }
 
     func start() {
+        refreshDockGeometry()
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshDockGeometry), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(refreshDockGeometry), name: Notification.Name("com.apple.dock.prefchanged"), object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(applicationTerminated(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(spaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         let mask: NSEvent.EventTypeMask = [
             .mouseMoved,
             .leftMouseDragged,
@@ -805,8 +704,8 @@ final class DockHoverCoordinator {
            isCyclingWindowsWithKeyboard,
            !event.flags.contains(.maskControl) {
             isCyclingWindowsWithKeyboard = false
-            if panelController.isVisible {
-                activateSelectedWindow()
+            if panelController.isVisible, let window = panelController.model.selectedWindow {
+                activate(window)
             }
             return false
         }
@@ -814,7 +713,8 @@ final class DockHoverCoordinator {
         guard panelController.isVisible else { return false }
         if type == .keyDown,
            keyCode == 48,
-           event.flags.contains(.maskControl) {
+           event.flags.contains(.maskControl),
+           event.flags.intersection([.maskAlternate, .maskCommand]).isEmpty {
             guard panelController.model.selectAdjacentWindow(
                 reverse: event.flags.contains(.maskShift)
             ) else {
@@ -829,22 +729,30 @@ final class DockHoverCoordinator {
             return true
         }
         if type == .keyDown, keyCode == 53, isCyclingWindowsWithKeyboard {
-            isCyclingWindowsWithKeyboard = false
-            panelController.hide()
+            dismissSelection()
             return true
         }
         return false
     }
 
-    private func activateSelectedWindow() {
-        guard let application = requestedApplication,
-              let window = panelController.model.selectedWindow else {
-            return
+    private func activate(_ window: WindowPreview) {
+        guard let application = requestedApplication else { return }
+        Task { @MainActor in
+            guard requestedApplication == application, panelController.isVisible else { return }
+            guard window.activate(in: application.processIdentifier) else {
+                hoverCache.discard(pid: application.processIdentifier)
+                panelController.model.selectionNotice = "无法确定目标窗口"
+                return
+            }
+            hoverCache.didActivate(window, for: application)
+            dismissSelection()
         }
-        AccessibilityReader.focus(
-            window: window,
-            processIdentifier: application.processIdentifier
-        )
+    }
+
+    private func dismissSelection() {
+        isCyclingWindowsWithKeyboard = false
+        loadTask?.cancel()
+        requestedApplication = nil
         panelController.hide()
     }
 
@@ -856,8 +764,9 @@ final class DockHoverCoordinator {
             installKeyboardEventTapIfNeeded()
         }
         guard accessibilityTrusted else {
-            if panelController.isVisible {
-                panelController.hide()
+            if requestedApplication != nil {
+                hoveredApplication = nil
+                dismissSelection()
             }
             return
         }
@@ -896,6 +805,7 @@ final class DockHoverCoordinator {
         }
 
         if hoveredApplication != nil || requestedApplication != nil {
+            isCyclingWindowsWithKeyboard = false
             hoveredApplication = nil
             loadTask?.cancel()
             loadTask = nil
@@ -1023,39 +933,62 @@ final class DockHoverCoordinator {
     }
 
     private func isInDockHotZone(_ point: CGPoint) -> Bool {
-        dockHotZones.contains { $0.contains(point) }
+        if dockHotZones.contains(where: { $0.contains(point) }) { return true }
+        guard potentialDockZones.contains(where: { $0.contains(point) }),
+              ProcessInfo.processInfo.systemUptime - lastDockSettingsRead >= 2 else { return false }
+        lastDockSettingsRead = ProcessInfo.processInfo.systemUptime
+        guard currentDockOrientation() != panelController.orientation else { return false }
+        refreshDockGeometry()
+        return dockHotZones.contains { $0.contains(point) }
+    }
+
+    private func currentDockOrientation() -> String {
+        CFPreferencesCopyAppValue("orientation" as CFString, "com.apple.dock" as CFString) as? String ?? "bottom"
+    }
+
+    @objc private func refreshDockGeometry() {
+        let orientation = currentDockOrientation()
+        let tileSize = (CFPreferencesCopyAppValue("tilesize" as CFString, "com.apple.dock" as CFString) as? NSNumber)?.doubleValue ?? 64
+        lastDockSettingsRead = ProcessInfo.processInfo.systemUptime
+        let zones = Self.makeDockHotZones(orientation: orientation, depth: min(max(tileSize + 32, 84), 128))
+        if zones != dockHotZones {
+            cancelPendingHitTest()
+            hoveredApplication = nil
+            dismissSelection()
+            dockHotZones = zones
+        }
+        potentialDockZones = ["bottom", "left", "right"].flatMap { Self.makeDockHotZones(orientation: $0, depth: 128) }
+        panelController.orientation = orientation
+    }
+
+    @objc private func applicationTerminated(_ notification: Notification) {
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        if requestedApplication?.processIdentifier == app.processIdentifier {
+            hoveredApplication = nil
+            dismissSelection()
+        }
+        hoverCache.discard(pid: app.processIdentifier)
+        windowOrderByProcess.removeValue(forKey: app.processIdentifier)
+        thumbnailCache.discard(pid: app.processIdentifier)
+    }
+
+    @objc private func spaceChanged() {
+        hoverCache = HoverPreviewCache()
+        cancelPendingHitTest()
+        hoveredApplication = nil
+        dismissSelection()
     }
 
     private static func makeDockHotZones(orientation: String, depth: CGFloat) -> [CGRect] {
         NSScreen.screens.map { screen in
-            switch orientation {
-            case "left":
-                return CGRect(
-                    x: screen.frame.minX,
-                    y: screen.frame.minY,
-                    width: depth,
-                    height: screen.frame.height
-                )
-            case "right":
-                return CGRect(
-                    x: screen.frame.maxX - depth,
-                    y: screen.frame.minY,
-                    width: depth,
-                    height: screen.frame.height
-                )
-            default:
-                return CGRect(
-                    x: screen.frame.minX,
-                    y: screen.frame.minY,
-                    width: screen.frame.width,
-                    height: depth
-                )
-            }
+            DockGeometry.hotZone(in: screen.frame, orientation: orientation, depth: depth)
         }
     }
 
     private func show(application: DockApplication) {
         requestedApplication = application
+        isCyclingWindowsWithKeyboard = false
+        loadTask?.cancel()
         panelController.model.resetSelection()
         guard CGPreflightScreenCaptureAccess() else {
             AppLog.runtime.error("Screen capture permission missing")
@@ -1064,159 +997,81 @@ final class DockHoverCoordinator {
             panelController.model.fail(message: "请先在菜单栏开启屏幕录制权限")
             return
         }
-        loadTask?.cancel()
-        loadTask = Task(priority: .utility) { [weak self] in
+        let settledAt = hitTestDeadline - hitTestSettleDelay
+        loadTask = hoverCache.visit(application) { snapshot in
+            panelController.model.present(applicationName: application.name, windows: snapshot.windows, preferredWindowID: snapshot.preferredID)
+            panelController.show(application: application, windowCount: snapshot.windows.count)
+            AppLog.runtime.debug("Preview snapshot hit: windows=\(snapshot.windows.count)")
+        } refresh: { [weak self] in
+            guard let self else { return }
+            let pid = application.processIdentifier
             do {
-                guard let self else { return }
-                let rawDescriptors = await WindowCaptureService.lightweightWindowDescriptors(
-                    processIdentifier: application.processIdentifier
-                )
-                var preferredWindowID = rawDescriptors.flatMap {
-                    AccessibilityReader.preferredWindowID(
-                        processIdentifier: application.processIdentifier,
-                        windows: $0
-                    ) ?? $0.first?.id
-                }
-                let descriptors = rawDescriptors.map {
-                    self.windowsInStableOrder(
-                        $0,
-                        processIdentifier: application.processIdentifier,
-                        id: { $0.id }
-                    )
+                if hideTask != nil { try await Task.sleep(for: .seconds(hideDelay)) }
+                guard requestedApplication == application, hideTask == nil else { return }
+                async let visible = WindowCaptureService.lightweightWindowDescriptors(processIdentifier: pid)
+                let inventory = await WindowInventory.read(pid: pid)
+                let descriptors = await visible
+                try Task.checkCancellation()
+                var captureList: [WindowCaptureService.Candidate]?
+                let candidates: [WindowDescriptor]
+                if let descriptors, !descriptors.isEmpty || !inventory.windows.contains(where: { !$0.minimized }) {
+                    candidates = descriptors
+                } else {
+                    captureList = try await WindowCaptureService.windowCandidates(processIdentifier: pid)
+                    candidates = captureList?.map(\.descriptor) ?? []
                 }
                 try Task.checkCancellation()
-                guard self.requestedApplication == application else { return }
+                let (images, missing) = thumbnailCache.lookup(candidates, pid: pid, now: ProcessInfo.processInfo.systemUptime)
+                let cards = inventory.cards(visible: candidates, images: images)
+                let preferred = inventory.preferred.map(WindowPreview.ID.accessible) ?? cards.first?.id
+                let ordered = windowsInStableOrder(cards, processIdentifier: pid)
+                if isCyclingWindowsWithKeyboard, !ordered.contains(where: { $0.id == self.panelController.model.selectedWindowID }) {
+                    isCyclingWindowsWithKeyboard = false
+                }
+                hoverCache.store(ordered, preferredID: preferred, for: application)
+                panelController.model.present(applicationName: application.name, windows: ordered, preferredWindowID: preferred,
+                                              preserveSelection: isCyclingWindowsWithKeyboard)
+                panelController.show(application: application, windowCount: ordered.count)
+                let readyMs = Int((ProcessInfo.processInfo.systemUptime - settledAt) * 1000)
+                AppLog.runtime.info("Preview ready: windows=\(cards.count) missing=\(missing.count) readyMs=\(readyMs)")
+                guard !missing.isEmpty else { return }
 
-                let now = ProcessInfo.processInfo.systemUptime
-                self.removeExpiredCacheEntries(now: now)
-                if let descriptors, !descriptors.isEmpty {
-                    let cached = descriptors.compactMap {
-                        self.cachedPreview(
-                            for: $0,
-                            processIdentifier: application.processIdentifier,
-                            now: now
-                        )
+                try await Task.sleep(nanoseconds: UInt64(loadDelay * 1_000_000_000))
+                if captureList == nil {
+                    captureList = try? await WindowCaptureService.windowCandidates(processIdentifier: pid)
+                }
+                let sources = Dictionary(uniqueKeysWithValues: (captureList ?? []).map { ($0.descriptor.id, $0) })
+                var attempts = 0
+                var updated: [WindowPreview.ID: NSImage] = [:]
+                let cardIDs = Dictionary(uniqueKeysWithValues: zip(candidates, cards).map { ($0.id, $1.id) })
+                for descriptor in missing {
+                    try Task.checkCancellation()
+                    var image: NSImage?
+                    if let source = sources[descriptor.id] {
+                        attempts += 1
+                        image = await WindowCaptureService.previewImage(for: source.window)
                     }
-                    if cached.count == descriptors.count {
-                        self.panelController.model.present(
-                            applicationName: application.name,
-                            windows: cached,
-                            preferredWindowID: preferredWindowID
-                        )
-                        self.panelController.show(
-                            application: application,
-                            windowCount: cached.count
-                        )
-                        AppLog.runtime.debug(
-                            "Metadata cache hit for \(application.name, privacy: .public): windows=\(cached.count)"
-                        )
-                        return
-                    }
+                    try Task.checkCancellation()
+                    thumbnailCache.store(image, for: descriptor, pid: pid, now: ProcessInfo.processInfo.systemUptime)
+                    if let id = cardIDs[descriptor.id], let image { updated[id] = image }
                 }
-
-                self.panelController.model.beginLoading(applicationName: application.name)
-                self.panelController.show(application: application)
-                try await Task.sleep(
-                    nanoseconds: UInt64(self.loadDelay * 1_000_000_000)
-                )
-                try Task.checkCancellation()
-                guard self.requestedApplication == application else { return }
-
-                let loadStartedAt = ProcessInfo.processInfo.systemUptime
-                let captureCandidates = try await WindowCaptureService.windowCandidates(
-                    processIdentifier: application.processIdentifier
-                )
-                if preferredWindowID == nil {
-                    let candidateDescriptors = captureCandidates.map {
-                        WindowDescriptor(
-                            id: $0.preview.id,
-                            title: $0.preview.title,
-                            frame: $0.preview.frame
-                        )
-                    }
-                    preferredWindowID = AccessibilityReader.preferredWindowID(
-                        processIdentifier: application.processIdentifier,
-                        windows: candidateDescriptors
-                    ) ?? captureCandidates.first?.preview.id
+                AppLog.runtime.info("Preview images: attempts=\(attempts) images=\(updated.count)")
+                guard !updated.isEmpty else { return }
+                let enriched = ordered.map { card in
+                    updated[card.id].map { WindowPreview(id: card.id, title: card.title, isMinimized: false, image: $0) } ?? card
                 }
-                let orderedCaptureCandidates = self.windowsInStableOrder(
-                    captureCandidates,
-                    processIdentifier: application.processIdentifier,
-                    id: { $0.preview.id }
-                )
-                try Task.checkCancellation()
-                guard self.requestedApplication == application else { return }
-                let candidates = orderedCaptureCandidates.map(\.preview)
-
-                let cacheCheckTime = ProcessInfo.processInfo.systemUptime
-                self.removeExpiredCacheEntries(now: cacheCheckTime)
-                let cached = candidates.compactMap {
-                    self.cachedPreview(
-                        id: $0.id,
-                        title: $0.title,
-                        frame: $0.frame,
-                        processIdentifier: application.processIdentifier,
-                        now: cacheCheckTime
-                    )
-                }
-                if !cached.isEmpty,
-                   candidates.map(\.id).starts(with: cached.map(\.id)),
-                   preferredWindowID.map({ preferredID in
-                       cached.contains { $0.id == preferredID }
-                   }) ?? true {
-                    self.panelController.model.finish(
-                        windows: cached,
-                        preferredWindowID: preferredWindowID
-                    )
-                    self.panelController.resizeAndReposition(
-                        application: application,
-                        windowCount: cached.count
-                    )
-                }
-
-                let cachedIDs = Set(cached.map(\.id))
-                let uncachedCandidates = orderedCaptureCandidates.filter {
-                    !cachedIDs.contains($0.preview.id)
-                }
-                let captured = try await WindowCaptureService.capturedPreviews(
-                    for: uncachedCandidates
-                )
-                try Task.checkCancellation()
-                guard self.requestedApplication == application else { return }
-
-                for preview in captured {
-                    self.thumbnailCache[preview.id] = CachedThumbnail(
-                        preview: preview,
-                        processIdentifier: application.processIdentifier,
-                        capturedAt: ProcessInfo.processInfo.systemUptime
-                    )
-                }
-                let previewsByID = Dictionary(
-                    uniqueKeysWithValues: (cached + captured).map { ($0.id, $0) }
-                )
-                let windows = candidates.compactMap { previewsByID[$0.id] }
-                let elapsedMilliseconds = Int(
-                    (ProcessInfo.processInfo.systemUptime - loadStartedAt) * 1_000
-                )
-                AppLog.runtime.info(
-                    "Preview load for \(application.name, privacy: .public): candidates=\(candidates.count) valid=\(windows.count) captured=\(captured.count) elapsedMs=\(elapsedMilliseconds)"
-                )
-                self.panelController.model.finish(
-                    windows: windows,
-                    preferredWindowID: preferredWindowID
-                )
-                self.panelController.resizeAndReposition(
-                    application: application,
-                    windowCount: windows.count
-                )
+                hoverCache.store(enriched, preferredID: preferred, for: application)
+                panelController.model.present(applicationName: application.name, windows: enriched, preferredWindowID: preferred)
             } catch is CancellationError {
                 return
             } catch {
                 AppLog.runtime.error(
                     "Preview loading failed: \(error.localizedDescription, privacy: .public)"
                 )
-                guard self?.requestedApplication == application else { return }
-                self?.panelController.model.fail(message: "无法读取窗口缩略图")
+                guard !Task.isCancelled, requestedApplication == application, !panelController.isVisible else { return }
+                panelController.model.beginLoading(applicationName: application.name)
+                panelController.model.fail(message: "无法读取窗口列表")
+                panelController.show(application: application)
             }
         }
     }
@@ -1240,56 +1095,15 @@ final class DockHoverCoordinator {
         }
     }
 
-    private func cachedPreview(
-        for descriptor: WindowDescriptor,
-        processIdentifier: pid_t,
-        now: TimeInterval
-    ) -> WindowPreview? {
-        cachedPreview(
-            id: descriptor.id,
-            title: descriptor.title,
-            frame: descriptor.frame,
-            processIdentifier: processIdentifier,
-            now: now
-        )
-    }
-
-    private func cachedPreview(
-        id: CGWindowID,
-        title: String,
-        frame: CGRect,
-        processIdentifier: pid_t,
-        now: TimeInterval
-    ) -> WindowPreview? {
-        guard let cached = thumbnailCache[id],
-              cached.processIdentifier == processIdentifier,
-              now - cached.capturedAt <= cacheLifetime,
-              cached.preview.title == title,
-              WindowSelection.framesMatch(cached.preview.frame, frame) else {
-            return nil
-        }
-        return cached.preview
-    }
-
-    private func removeExpiredCacheEntries(now: TimeInterval) {
-        thumbnailCache = thumbnailCache.filter {
-            now - $0.value.capturedAt <= cacheLifetime
-        }
-    }
-
-    private func windowsInStableOrder<Element>(
-        _ windows: [Element],
-        processIdentifier: pid_t,
-        id: (Element) -> CGWindowID
-    ) -> [Element] {
-        let currentIDs = windows.map(id)
+    private func windowsInStableOrder(_ windows: [WindowPreview], processIdentifier: pid_t) -> [WindowPreview] {
+        let currentIDs = windows.map(\.id)
         let stableIDs = WindowOrdering.preservingExistingOrder(
             current: currentIDs,
             previous: windowOrderByProcess[processIdentifier] ?? []
         )
         windowOrderByProcess[processIdentifier] = stableIDs
         let windowsByID = Dictionary(
-            uniqueKeysWithValues: windows.map { (id($0), $0) }
+            uniqueKeysWithValues: windows.map { ($0.id, $0) }
         )
         return stableIDs.compactMap { windowsByID[$0] }
     }
@@ -1444,15 +1258,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func quit() {
         NSApp.terminate(nil)
-    }
-}
-
-@main
-enum DockWindowPreviewApp {
-    static func main() {
-        let application = NSApplication.shared
-        let delegate = AppDelegate()
-        application.delegate = delegate
-        application.run()
     }
 }

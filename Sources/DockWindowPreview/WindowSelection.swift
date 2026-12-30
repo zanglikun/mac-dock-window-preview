@@ -1,6 +1,24 @@
 import CoreGraphics
 import Foundation
 
+struct WindowSignature {
+    let title: String
+    let frame: CGRect
+
+    func match(in candidates: [WindowSignature]) -> Int? {
+        let matchingFrames = candidates.indices.filter { WindowSelection.framesMatch(frame, candidates[$0].frame) }
+        let exact = matchingFrames.filter { candidates[$0].title == title }
+        if !exact.isEmpty { return exact.count == 1 ? exact[0] : nil }
+        let decorated = matchingFrames.filter { index in
+            let other = candidates[index].title
+            return [" - ", " — ", " – "].contains { separator in
+                other.hasPrefix(title + separator) || title.hasPrefix(other + separator)
+            }
+        }
+        return decorated.count == 1 ? decorated[0] : nil
+    }
+}
+
 enum WindowSelection {
     static func isEligible(
         title: String?,
